@@ -1,0 +1,15 @@
+{
+	"fixed": {
+		"file_version": "0.1.0"
+	},
+	"info": {
+		"0000": {
+			"ProductVersion": "0.1.0",
+			"CompanyName": "DSH",
+			"FileDescription": "DSH Desktop - Wails wrapper for the DSH Web UI",
+			"LegalCopyright": "© 2025, DSH",
+			"ProductName": "DSH Desktop",
+			"Comments": "This is a comment"
+		}
+	}
+}

@@ -68,9 +68,9 @@ func main() {
 		MinHeight: 600,
 		// Keep the native system title bar (no frameless window).
 		URL:              initialURL,
-		BackgroundColour: application.NewRGB(245, 246, 250),
+		BackgroundColour: application.NewRGB(255, 255, 255),
 		Mac: application.MacWindow{
-			TitleBar: application.MacTitleBarDefault,
+			TitleBar: application.MacTitleBarHiddenInset,
 		},
 		// The bootstrap page is the only page that may need devtools;
 		// the DSH web page itself is a remote origin.

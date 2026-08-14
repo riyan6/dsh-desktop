@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -14,11 +16,70 @@ import (
 //
 // dsh runs directly; we start it in its own process group so that on app
 // exit we can signal only the tree we created.
+// In addition, we inject a rich PATH containing the executable's directory
+// (e.g. nvm node directory) and all standard bin paths, ensuring shebangs like
+// #!/usr/bin/env node resolve cleanly when launched from Finder.
 func configureDSHProcess(cmd *exec.Cmd, executable string) {
 	cmd.Args = []string{executable, "web"}
 	// Start the child in a new process group (setsid). A positive
 	// Setpgid value makes the child the group leader.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	// Construct comprehensive PATH for child process
+	exeDir := filepath.Dir(executable)
+	currentPath := os.Getenv("PATH")
+
+	paths := []string{exeDir}
+	if home, err := os.UserHomeDir(); err == nil {
+		paths = append(paths,
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, "bin"),
+			filepath.Join(home, ".cargo", "bin"),
+			filepath.Join(home, ".bun", "bin"),
+			filepath.Join(home, ".volta", "bin"),
+			filepath.Join(home, ".fnm", "current", "bin"),
+			filepath.Join(home, ".asdf", "shims"),
+			filepath.Join(home, "Library", "pnpm"),
+			filepath.Join(home, ".pnpm-global", "bin"),
+			filepath.Join(home, ".yarn", "bin"),
+		)
+	}
+	paths = append(paths,
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+		"/usr/sbin",
+		"/sbin",
+	)
+	if currentPath != "" {
+		paths = append(paths, currentPath)
+	}
+
+	seen := make(map[string]bool)
+	var cleanPaths []string
+	for _, p := range paths {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			cleanPaths = append(cleanPaths, p)
+		}
+	}
+	newPath := strings.Join(cleanPaths, ":")
+
+	env := os.Environ()
+	pathSet := false
+	for i, e := range env {
+		if strings.HasPrefix(e, "PATH=") {
+			env[i] = "PATH=" + newPath
+			pathSet = true
+			break
+		}
+	}
+	if !pathSet {
+		env = append(env, "PATH="+newPath)
+	}
+	cmd.Env = env
 }
 
 // terminateOwnedProcessTree sends SIGTERM to the process group, waits a
@@ -56,6 +117,14 @@ func processAlive(pid int) bool {
 	// Signal 0 only checks for existence.
 	err = process.Signal(syscall.Signal(0))
 	return err == nil
+}
+
+// terminateProcessDirect forcibly terminates a single process by PID on macOS.
+func terminateProcessDirect(pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid pid %d", pid)
+	}
+	return syscall.Kill(pid, syscall.SIGKILL)
 }
 
 // processExitCode extracts the exit code from a process wait status on

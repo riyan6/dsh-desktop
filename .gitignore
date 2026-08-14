@@ -11,3 +11,5 @@ build/android/overlay.json
 build/android/gen/
 # Development specification document - not to be pushed
 dev.md
+# macOS Finder metadata
+.DS_Store

@@ -1,5 +1,7 @@
 .task
 bin
+# Local build artifact copied to repo root
+/dsh-desktop.exe
 frontend/dist
 frontend/node_modules
 build/linux/appimage/build

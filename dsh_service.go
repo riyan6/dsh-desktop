@@ -13,9 +13,15 @@ import (
 )
 
 const (
-	// startReadyTimeout is how long we wait for the dsh web server to
-	// become reachable after launching it.
-	startReadyTimeout = 15 * time.Second
+	// startReadyTimeout is how long StartDSH waits for the dsh web server
+	// to become reachable before returning a timeout to the frontend.
+	//
+	// The budget is generous on purpose: on Windows the first launch of a
+	// node-based CLI after a boot can take tens of seconds ( Defender
+	// scans + cold file cache), while later launches start in ~1s. When
+	// this timeout fires the dsh process is NOT killed — a background
+	// monitor keeps waiting and auto-navigates once the service is up.
+	startReadyTimeout = 60 * time.Second
 
 	// startPollInterval is how often we probe while waiting for readiness.
 	startPollInterval = 250 * time.Millisecond
@@ -41,6 +47,37 @@ type StartResult struct {
 	Error   string `json:"error"`
 }
 
+// dshProcessResult is the monitor's final verdict for a launched process:
+// either the ready URL (err == nil) or the reason it failed.
+type dshProcessResult struct {
+	url string
+	err error
+}
+
+// dshProcess bundles a launched dsh web process with the plumbing used to
+// wait for its readiness.
+//
+// A single monitor goroutine (see monitorDSHProcess) owns the readiness
+// logic, so repeated StartDSH calls (e.g. the user clicking retry while the
+// first launch is still booting) re-attach to the same process instead of
+// spawning a second one.
+type dshProcess struct {
+	cmd *exec.Cmd
+
+	// urlCh carries a URL parsed from dsh output (at most one value).
+	urlCh chan string
+	// exitCh carries the cmd.Wait() result (exactly one value).
+	exitCh chan error
+	// finished is closed by the monitor goroutine when it is done, i.e.
+	// when the process became ready or exited.
+	finished chan struct{}
+
+	// result is the monitor's final verdict. It is written once, before
+	// finished is closed; reading it after finished has closed is
+	// race-free without further locking.
+	result dshProcessResult
+}
+
 // DSHService is the Go service bound to the frontend.
 //
 // All fields that can be touched from more than one goroutine are guarded
@@ -57,9 +94,12 @@ type DSHService struct {
 	running   bool
 	starting  bool
 
-	// ownedProcess is the dsh process this app started (nil when dsh was
-	// already running before the app launched, or when not started yet).
-	ownedProcess *exec.Cmd
+	// owned is the dsh process this app started (nil when dsh was already
+	// running before the app launched, or when not started yet). It stays
+	// set after a successful start so app exit still cleans the process
+	// up; only the monitor's failure path and terminateOwnedProcess clear
+	// it.
+	owned *dshProcess
 
 	mainWindow *application.WebviewWindow
 
@@ -238,29 +278,67 @@ func (s *DSHService) StartDSH() StartResult {
 		return StartResult{Success: true, URL: DefaultDSHURL}
 	}
 
-	// 3. Launch dsh web and wait for it to become ready.
-	readyURL, err := launchDSHWebFn(s, executable)
-	if err != nil {
-		slog.Error("DSH startup failed", "error", err)
-		return StartResult{Success: false, Error: err.Error()}
+	// 3. Re-attach to a process we already launched and that is still
+	//    booting; never launch a second dsh while the first is alive
+	//    (e.g. the user clicking retry right after a slow first attempt).
+	proc := s.aliveOwnedProcess()
+	if proc != nil {
+		slog.Info("previously launched dsh still starting; waiting for it instead of launching another process")
+	} else {
+		var err error
+		proc, err = launchDSHWebFn(s, executable)
+		if err != nil {
+			slog.Error("DSH startup failed", "error", err)
+			return StartResult{Success: false, Error: err.Error()}
+		}
+		// Record ownership here (again) rather than only inside
+		// launchDSHWeb so that test stubs of launchDSHWebFn keep the
+		// re-attach logic working. Writing the same proc twice is
+		// harmless.
+		s.mu.Lock()
+		s.owned = proc
+		s.mu.Unlock()
 	}
 
-	s.mu.Lock()
-	s.running = true
-	s.currentURL = readyURL
-	s.mu.Unlock()
-	slog.Info("DSH ready", "url", readyURL)
+	// 4. Wait for readiness, bounded by readyTimeout. On timeout the dsh
+	//    process keeps running and its monitor goroutine keeps polling;
+	//    once the service finally comes up the monitor flips the state to
+	//    running and navigates the main window, so the UI recovers by
+	//    itself even if the user does not click retry.
+	select {
+	case <-proc.finished:
+		res := proc.result
+		if res.err != nil {
+			slog.Error("DSH startup failed", "error", res.err)
+			return StartResult{Success: false, Error: res.err.Error()}
+		}
+		s.mu.Lock()
+		wasRunning := s.running
+		s.running = true
+		s.currentURL = res.url
+		s.mu.Unlock()
+		// The monitor usually navigated already; only navigate when we
+		// are the one flipping running to true (same check-and-set as
+		// the monitor, under the same mutex).
+		if !wasRunning {
+			s.navigateMainWindow(res.url)
+		}
+		return StartResult{Success: true, URL: res.url}
 
-	// 4. Navigate the main window to the DSH URL.
-	s.navigateMainWindow(readyURL)
-	return StartResult{Success: true, URL: readyURL}
+	case <-time.After(s.readyTimeout):
+		return StartResult{Success: false, Error: fmt.Sprintf(
+			"启动 DSH Web 超时（已等待 %s 仍未就绪）。进程仍在后台启动中，就绪后将自动进入界面；也可点击重试。",
+			s.readyTimeout)}
+	}
 }
 
-// launchDSHWeb starts the dsh web process, captures its output, and waits
-// until the web service is reachable (or the process exits / times out).
+// launchDSHWeb starts the dsh web process, captures its output, records it
+// as the owned process and starts the readiness monitor goroutine. It does
+// NOT wait for readiness — waiting (with a timeout, and re-attaching on
+// retry) is StartDSH's job.
 //
 // It is a method so tests can replace it via launchDSHWebFn.
-func (s *DSHService) launchDSHWeb(executable string) (string, error) {
+func (s *DSHService) launchDSHWeb(executable string) (*dshProcess, error) {
 	// Build the command.
 	cmd := exec.Command(executable, "web")
 	configureDSHProcess(cmd, executable)
@@ -270,62 +348,111 @@ func (s *DSHService) launchDSHWeb(executable string) (string, error) {
 	s.logBuffer.Reset()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", fmt.Errorf("无法创建 stdout 管道: %v", err)
+		return nil, fmt.Errorf("无法创建 stdout 管道: %v", err)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return "", fmt.Errorf("无法创建 stderr 管道: %v", err)
+		return nil, fmt.Errorf("无法创建 stderr 管道: %v", err)
 	}
 
 	// Start the process.
 	slog.Info("starting dsh web", "executable", executable)
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("启动 dsh web 失败: %v", err)
+		return nil, fmt.Errorf("启动 dsh web 失败: %v", err)
 	}
 	pid := cmd.Process.Pid
 	slog.Info("dsh process started", "pid", pid)
 
+	// Platform-specific post-start hook (e.g. Job Object registration on Windows).
+	_ = postStartDSHProcess(cmd)
+
+	proc := &dshProcess{
+		cmd:      cmd,
+		urlCh:    make(chan string, 1),
+		exitCh:   make(chan error, 1),
+		finished: make(chan struct{}),
+	}
+
 	// Record the owned process (so app exit can clean it up).
 	s.mu.Lock()
-	s.ownedProcess = cmd
+	s.owned = proc
 	s.mu.Unlock()
 
 	// Drain stdout/stderr in background so dsh never blocks.
 	urlReader := &dshURLReader{}
-	urlChan := make(chan string, 1)
-	go drainAndScan(stdout, s.logBuffer, urlReader, urlChan)
-	go drainAndScan(stderr, s.logBuffer, urlReader, urlChan)
+	go drainAndScan(stdout, s.logBuffer, urlReader, proc.urlCh)
+	go drainAndScan(stderr, s.logBuffer, urlReader, proc.urlCh)
 
 	// Wait for the process to exit in exactly one goroutine.
-	exitCh := make(chan error, 1)
 	go func() {
-		exitCh <- cmd.Wait()
+		proc.exitCh <- cmd.Wait()
 	}()
 
-	// Wait for the web service to become ready.
-	return s.waitForDSHReady(urlChan, exitCh)
+	// The monitor owns the readiness logic and outlives StartDSH's
+	// timeout, which is what makes auto-recovery after a slow start
+	// possible.
+	go s.monitorDSHProcess(proc)
+	return proc, nil
 }
 
-// waitForDSHReady polls the DSH web endpoint until it responds, the
-// process exits, or the timeout elapses. It also watches the URL channel
-// for a validated URL parsed from dsh output.
-func (s *DSHService) waitForDSHReady(urlChan <-chan string, exitCh <-chan error) (string, error) {
-	deadline := time.Now().Add(s.readyTimeout)
+// monitorDSHProcess waits until the process is ready or exits, applies the
+// outcome to the service state and closes proc.finished. On success it also
+// navigates the main window, so a UI left on the error page after a
+// StartDSH timeout recovers by itself once the service finally comes up.
+func (s *DSHService) monitorDSHProcess(proc *dshProcess) {
+	url, err := s.awaitDSHReady(proc)
+	proc.result = dshProcessResult{url: url, err: err}
 
+	navigate := false
+	s.mu.Lock()
+	stale := s.owned != proc
+	if !stale {
+		if err == nil {
+			wasRunning := s.running
+			s.running = true
+			s.currentURL = url
+			navigate = !wasRunning
+		} else {
+			// The process is gone; forget it so the next StartDSH
+			// may launch a fresh one.
+			s.owned = nil
+		}
+	}
+	s.mu.Unlock()
+
+	switch {
+	case stale:
+		slog.Debug("dsh monitor result ignored (process no longer owned)", "error", err)
+	case err != nil:
+		slog.Error("dsh web exited before the service became ready", "error", err)
+	default:
+		slog.Info("DSH ready", "url", url)
+		if navigate {
+			s.navigateMainWindow(url)
+		}
+	}
+
+	close(proc.finished)
+}
+
+// awaitDSHReady polls the DSH web endpoint (and watches dsh's output for a
+// URL) until the service responds or the process exits. It has no deadline:
+// the bounded wait lives in StartDSH, while the monitor keeps this loop
+// running in the background after a StartDSH timeout.
+func (s *DSHService) awaitDSHReady(proc *dshProcess) (string, error) {
 	detectedURL := ""
-	lastProbeURL := ""
 
-	for time.Now().Before(deadline) {
+	for {
 		// 1. Did the process exit?
 		select {
-		case err := <-exitCh:
+		case err := <-proc.exitCh:
 			return "", s.startupFailure(err)
 		default:
 		}
 
 		// 2. Any URL emitted by dsh?
 		select {
-		case u := <-urlChan:
+		case u := <-proc.urlCh:
 			if u != "" && detectedURL == "" {
 				detectedURL = u
 				slog.Info("detected URL from dsh output", "url", u)
@@ -338,30 +465,44 @@ func (s *DSHService) waitForDSHReady(urlChan <-chan string, exitCh <-chan error)
 		if detectedURL != "" {
 			probeURL = detectedURL
 		}
-		if probeURL != lastProbeURL {
-			slog.Debug("probing DSH", "url", probeURL)
-			lastProbeURL = probeURL
-		}
 		if s.probeFn(probeURL) {
-			slog.Info("DSH ready")
+			slog.Info("DSH endpoint responding", "url", probeURL)
 			return probeURL, nil
 		}
 
 		// 4. Wait a little before the next poll.
 		select {
 		case <-time.After(startPollInterval):
-		case err := <-exitCh:
+		case err := <-proc.exitCh:
 			// Process exited during the sleep.
 			return "", s.startupFailure(err)
-		case u := <-urlChan:
+		case u := <-proc.urlCh:
 			if u != "" && detectedURL == "" {
 				detectedURL = u
 				slog.Info("detected URL from dsh output", "url", u)
 			}
 		}
 	}
+}
 
-	return "", fmt.Errorf("启动 DSH Web 超时（%s 内未就绪），请检查 dsh web 是否正常", s.readyTimeout)
+// aliveOwnedProcess returns the still-booting dsh process this app launched,
+// or nil. A process counts as alive while its monitor has not finished —
+// i.e. it has neither become ready (running would be true) nor exited. Any
+// stale entry is cleared so a fresh launch is allowed.
+func (s *DSHService) aliveOwnedProcess() *dshProcess {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	proc := s.owned
+	if proc == nil {
+		return nil
+	}
+	select {
+	case <-proc.finished:
+		s.owned = nil
+		return nil
+	default:
+		return proc
+	}
 }
 
 // startupFailure builds a readable error for the case where the dsh
@@ -395,20 +536,20 @@ func (s *DSHService) navigateMainWindow(url string) {
 }
 
 // terminateOwnedProcess stops the dsh process this app launched (if any).
-// It is a no-op when the app did not start dsh (ownedProcess == nil), so
-// an externally-started dsh is never touched.
+// It is a no-op when the app did not start dsh (owned == nil), so an
+// externally-started dsh is never touched.
 func (s *DSHService) terminateOwnedProcess() {
 	s.mu.Lock()
-	cmd := s.ownedProcess
-	s.ownedProcess = nil
+	proc := s.owned
+	s.owned = nil
 	s.running = false
 	s.mu.Unlock()
 
-	if cmd == nil || cmd.Process == nil {
+	if proc == nil || proc.cmd == nil || proc.cmd.Process == nil {
 		slog.Info("no owned dsh process to terminate")
 		return
 	}
-	pid := cmd.Process.Pid
+	pid := proc.cmd.Process.Pid
 	slog.Info("terminating owned dsh process", "pid", pid)
 	if err := terminateOwnedProcessTree(pid); err != nil {
 		slog.Error("failed to terminate owned dsh process", "pid", pid, "error", err)

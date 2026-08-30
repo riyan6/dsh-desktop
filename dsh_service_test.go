@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,7 +51,7 @@ func TestDSHStatus_Stopped(t *testing.T) {
 		t.Error("expected Running=false")
 	}
 	if st.Executable != "/fake/dsh" {
-		t.Errorf("Executable = %q", st.Executable)
+		t.Errorf("Executable = %q, want /fake/dsh", st.Executable)
 	}
 }
 
@@ -68,7 +69,7 @@ func TestDSHStatus_Running(t *testing.T) {
 		t.Error("expected Running=true")
 	}
 	if st.URL != DefaultDSHURL {
-		t.Errorf("URL = %q", st.URL)
+		t.Errorf("URL = %q, want %q", st.URL, DefaultDSHURL)
 	}
 }
 
@@ -92,22 +93,21 @@ func TestStartDSH_ConcurrentCalls(t *testing.T) {
 	s := NewDSHService()
 	s.readyTimeout = 2 * time.Second
 	s.probeFn = neverProbe()
+	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
 
 	var mu sync.Mutex
 	launchCount := 0
 	oldLaunch := launchDSHWebFn
-	launchDSHWebFn = func(svc *DSHService, exe string) (string, error) {
+	launchDSHWebFn = func(svc *DSHService, exe string) (*dshProcess, error) {
 		mu.Lock()
 		launchCount++
 		mu.Unlock()
-		return DefaultDSHURL, nil
+		proc := newFakeDSHProcess()
+		proc.result = dshProcessResult{url: DefaultDSHURL}
+		close(proc.finished) // pretend the monitor already succeeded
+		return proc, nil
 	}
 	defer func() { launchDSHWebFn = oldLaunch }()
-
-	s.mu.Lock()
-	s.installed = true
-	s.executable = "/fake/dsh"
-	s.mu.Unlock()
 
 	var wg sync.WaitGroup
 	results := make([]StartResult, 10)
@@ -145,19 +145,15 @@ func TestStartDSH_ConcurrentCalls(t *testing.T) {
 func TestStartDSH_AlreadyRunningDoesNotLaunch(t *testing.T) {
 	s := NewDSHService()
 	s.probeFn = func(url string) bool { return true } // already running
+	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
 
 	launched := false
 	oldLaunch := launchDSHWebFn
-	launchDSHWebFn = func(svc *DSHService, exe string) (string, error) {
+	launchDSHWebFn = func(svc *DSHService, exe string) (*dshProcess, error) {
 		launched = true
-		return "", nil
+		return newFakeDSHProcess(), nil
 	}
 	defer func() { launchDSHWebFn = oldLaunch }()
-
-	s.mu.Lock()
-	s.installed = true
-	s.executable = "/fake/dsh"
-	s.mu.Unlock()
 
 	res := s.StartDSH()
 	if !res.Success {
@@ -168,49 +164,107 @@ func TestStartDSH_AlreadyRunningDoesNotLaunch(t *testing.T) {
 	}
 }
 
-func TestWaitForDSHReady_Timeout(t *testing.T) {
+// TestStartDSH_TimeoutKeepsProcessAndRetryReattaches verifies the two
+// timeout-related behaviours:
+//
+//  1. a StartDSH timeout returns an error but keeps the still-booting
+//     process (it is not killed and not forgotten);
+//  2. a retry while that process is still booting re-attaches to it
+//     instead of launching a second dsh process.
+func TestStartDSH_TimeoutKeepsProcessAndRetryReattaches(t *testing.T) {
 	s := NewDSHService()
-	s.readyTimeout = 500 * time.Millisecond
+	s.readyTimeout = 150 * time.Millisecond
 	s.probeFn = neverProbe()
+	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
 
-	exitCh := make(chan error, 1)
-	urlCh := make(chan string)
+	var mu sync.Mutex
+	launchCount := 0
+	oldLaunch := launchDSHWebFn
+	launchDSHWebFn = func(svc *DSHService, exe string) (*dshProcess, error) {
+		mu.Lock()
+		launchCount++
+		mu.Unlock()
+		// A dsh that never becomes ready within the test's lifetime and
+		// never exits: its monitor keeps polling forever.
+		return newFakeDSHProcess(), nil
+	}
+	defer func() { launchDSHWebFn = oldLaunch }()
 
-	done := make(chan struct{})
-	var err error
-	go func() {
-		_, err = s.waitForDSHReady(urlCh, exitCh)
-		close(done)
-	}()
+	res := s.StartDSH()
+	if res.Success {
+		t.Fatal("expected first StartDSH to time out")
+	}
+	if !stringsContains(res.Error, "超时") {
+		t.Errorf("error = %q, want timeout message", res.Error)
+	}
 
-	select {
-	case <-done:
-		if err == nil {
-			t.Error("expected timeout error")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("waitForDSHReady did not time out")
+	// Retry immediately, while the first process is still booting.
+	res = s.StartDSH()
+	if res.Success {
+		t.Fatal("expected retry to time out as well")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if launchCount != 1 {
+		t.Errorf("launchCount = %d, want exactly 1 (retry must re-attach, not relaunch)", launchCount)
 	}
 }
 
-func TestWaitForDSHReady_ProcessExitsImmediately(t *testing.T) {
+// TestStartDSH_TimeoutAutoRecovers verifies that after a StartDSH timeout
+// the background monitor keeps waiting and flips the service to running
+// once the endpoint finally responds — even though nobody clicked retry.
+func TestStartDSH_TimeoutAutoRecovers(t *testing.T) {
 	s := NewDSHService()
-	s.readyTimeout = 5 * time.Second
+	s.readyTimeout = 100 * time.Millisecond
+	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
+
+	var probes atomic.Int32
+	s.probeFn = func(string) bool {
+		// Respond only after a few probes so StartDSH itself times out
+		// before the monitor sees readiness.
+		return probes.Add(1) > 3
+	}
+
+	oldLaunch := launchDSHWebFn
+	launchDSHWebFn = func(svc *DSHService, exe string) (*dshProcess, error) {
+		// Real monitor, fake process: no exit signal ever arrives.
+		proc := newFakeDSHProcess()
+		go svc.monitorDSHProcess(proc)
+		return proc, nil
+	}
+	defer func() { launchDSHWebFn = oldLaunch }()
+
+	res := s.StartDSH()
+	if res.Success {
+		t.Fatal("expected StartDSH to time out")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.GetStatus().Running {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("monitor did not flip the service to running after the timeout")
+}
+
+func TestAwaitDSHReady_ProcessExitsImmediately(t *testing.T) {
+	s := NewDSHService()
 	s.probeFn = neverProbe()
 
-	exitCh := make(chan error, 1)
-	urlCh := make(chan string)
-
-	// Simulate the dsh process exiting immediately with an error.
+	proc := newFakeDSHProcess()
+	// Simulate the dsh process exiting with an error shortly after launch.
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		exitCh <- &execExitError{}
+		proc.exitCh <- &execExitError{}
 	}()
 
 	done := make(chan struct{})
 	var err error
 	go func() {
-		_, err = s.waitForDSHReady(urlCh, exitCh)
+		_, err = s.awaitDSHReady(proc)
 		close(done)
 	}()
 
@@ -223,28 +277,26 @@ func TestWaitForDSHReady_ProcessExitsImmediately(t *testing.T) {
 			t.Errorf("error = %q, want exit message", err.Error())
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("waitForDSHReady did not detect process exit")
+		t.Fatal("awaitDSHReady did not detect process exit")
 	}
 }
 
-func TestWaitForDSHReady_DetectsURL(t *testing.T) {
+func TestAwaitDSHReady_DetectsURL(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer srv.Close()
 
 	s := NewDSHService()
-	s.readyTimeout = 5 * time.Second
 	s.probeFn = func(url string) bool { return url == srv.URL }
 
-	exitCh := make(chan error, 1)
-	urlCh := make(chan string, 1)
+	proc := newFakeDSHProcess()
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		urlCh <- srv.URL
+		proc.urlCh <- srv.URL
 	}()
 
-	url, err := s.waitForDSHReady(urlCh, exitCh)
+	url, err := s.awaitDSHReady(proc)
 	if err != nil {
-		t.Fatalf("waitForDSHReady returned error: %v", err)
+		t.Fatalf("awaitDSHReady returned error: %v", err)
 	}
 	if url != srv.URL {
 		t.Errorf("url = %q, want %q", url, srv.URL)

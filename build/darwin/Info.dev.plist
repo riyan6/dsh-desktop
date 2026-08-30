@@ -4,7 +4,7 @@
         <key>CFBundlePackageType</key>
             <string>APPL</string>
         <key>CFBundleName</key>
-            <string>DSH Desktop</string>
+            <string>DeepSeek Harness Desktop</string>
         <key>CFBundleExecutable</key>
             <string>dsh-desktop</string>
         <key>CFBundleIdentifier</key>

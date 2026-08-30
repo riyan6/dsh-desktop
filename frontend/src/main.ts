@@ -103,7 +103,7 @@ function updateUIState(state: StepState, data: { msg?: string; error?: string; p
             terminalErrorBlock.hidden = false;
             errorTitle.textContent = "Service Startup Failed";
             errorLog.textContent = data.error || "未知错误，请重试";
-            tLiveMsg.textContent = "服务异常终止，请检查日志后点击重试。";
+            tLiveMsg.textContent = "启动未完成，详见下方日志。若进程仍在后台启动，就绪后将自动进入界面。";
             break;
     }
 }

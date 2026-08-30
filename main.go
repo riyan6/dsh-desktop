@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 // Wails uses Go's `embed` package to embed the frontend files into the
@@ -14,6 +15,9 @@ import (
 
 //go:embed all:frontend/dist
 var assets embed.FS
+
+//go:embed build/appicon.png
+var appIcon []byte
 
 // main initialises the DSH service, refreshes the initial status, then
 // creates the Wails application. When DSH web is already running the main
@@ -24,6 +28,7 @@ func main() {
 
 	// 1. Create the service.
 	service := NewDSHService()
+	defer service.ServiceShutdown()
 
 	// 2. Refresh the initial status (dsh executable + web probe).
 	initial := service.RefreshStatus()
@@ -40,8 +45,9 @@ func main() {
 
 	// 4. Create the application.
 	app := application.New(application.Options{
-		Name:        "DSH Desktop",
-		Description: "DSH Desktop - Wails wrapper for the DSH Web UI",
+		Name:        "DeepSeek Harness Desktop",
+		Description: "DeepSeek Harness Desktop - Wails wrapper for the DSH Web UI",
+		Icon:        appIcon,
 		Services: []application.Service{
 			application.NewService(service),
 		},
@@ -50,6 +56,18 @@ func main() {
 		},
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: true,
+		},
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: "com.deepseek.harness.desktop",
+			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
+				if mainWindow := service.mainWindowRef(); mainWindow != nil {
+					if !mainWindow.IsVisible() {
+						mainWindow.Show()
+					}
+					mainWindow.Restore()
+					mainWindow.Focus()
+				}
+			},
 		},
 		OnShutdown: func() {
 			// Only terminate the dsh process this app started.
@@ -61,7 +79,7 @@ func main() {
 
 	// 5. Create the main window.
 	mainWindow := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:     "DSH Desktop",
+		Title:     "DeepSeek Harness Desktop",
 		Width:     1280,
 		Height:    800,
 		MinWidth:  900,
@@ -77,10 +95,42 @@ func main() {
 		DevToolsEnabled: false,
 	})
 
-	// 6. Save the window reference into the service.
+	showMainWindow := func() {
+		if !mainWindow.IsVisible() {
+			mainWindow.Show()
+		}
+		mainWindow.Focus()
+		mainWindow.Restore()
+	}
+
+	// 6. Create system tray.
+	tray := app.SystemTray.New()
+	tray.SetIcon(appIcon)
+	tray.SetTooltip("DeepSeek Harness Desktop")
+	tray.OnClick(showMainWindow)
+	tray.OnDoubleClick(showMainWindow)
+
+	trayMenu := application.NewMenu()
+	trayMenu.Add("显示主界面").OnClick(func(ctx *application.Context) {
+		showMainWindow()
+	})
+	trayMenu.AddSeparator()
+	trayMenu.Add("退出应用").OnClick(func(ctx *application.Context) {
+		service.ServiceShutdown()
+		app.Quit()
+	})
+	tray.SetMenu(trayMenu)
+
+	// When user clicks 'X' (window close button), exit the application immediately.
+	mainWindow.OnWindowEvent(events.Common.WindowClosing, func(event *application.WindowEvent) {
+		service.ServiceShutdown()
+		app.Quit()
+	})
+
+	// 7. Save the window reference into the service.
 	service.setWindow(mainWindow)
 
-	// 7. Run the application. This blocks until the app exits.
+	// 8. Run the application. This blocks until the app exits.
 	if err := app.Run(); err != nil {
 		slog.Error("application error", "error", err)
 		os.Exit(1)

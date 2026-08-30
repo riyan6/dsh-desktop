@@ -140,3 +140,8 @@ func processExitCode(err error) int {
 	}
 	return -1
 }
+
+// postStartDSHProcess is a no-op on macOS as process group (setpgid) is used.
+func postStartDSHProcess(cmd *exec.Cmd) error {
+	return nil
+}

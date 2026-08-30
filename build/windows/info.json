@@ -6,9 +6,9 @@
 		"0000": {
 			"ProductVersion": "0.1.0",
 			"CompanyName": "DSH",
-			"FileDescription": "DSH Desktop - Wails wrapper for the DSH Web UI",
+			"FileDescription": "DeepSeek Harness Desktop - Wails wrapper for the DSH Web UI",
 			"LegalCopyright": "© 2025, DSH",
-			"ProductName": "DSH Desktop",
+			"ProductName": "DeepSeek Harness Desktop",
 			"Comments": "This is a comment"
 		}
 	}

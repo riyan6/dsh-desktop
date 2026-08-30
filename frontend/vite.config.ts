@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 import wails from "@wailsio/runtime/plugins/vite";
 
@@ -9,4 +10,12 @@ export default defineConfig({
     strictPort: true,
   },
   plugins: [wails("./bindings")],
+  build: {
+    rollupOptions: {
+      input: {
+        main: resolve(import.meta.dirname, "index.html"),
+        settings: resolve(import.meta.dirname, "settings.html"),
+      },
+    },
+  },
 });

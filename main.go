@@ -19,6 +19,34 @@ var assets embed.FS
 //go:embed build/appicon.png
 var appIcon []byte
 
+// settingsWindowName is the unique window name of the settings window, used
+// with WindowManager.GetByName to reuse a still-open settings window.
+const settingsWindowName = "settings"
+
+// openSettingsWindow shows the settings window, creating it on first use.
+// Closing the settings window destroys it; the next call recreates it.
+func openSettingsWindow(app *application.App) {
+	if w, ok := app.Window.GetByName(settingsWindowName); ok {
+		if !w.IsVisible() {
+			w.Show()
+		}
+		w.Restore()
+		w.Focus()
+		return
+	}
+	app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:             settingsWindowName,
+		Title:            "应用设置 - DeepSeek Harness Desktop",
+		Width:            780,
+		Height:           620,
+		MinWidth:         620,
+		MinHeight:        480,
+		URL:              "/settings.html",
+		BackgroundColour: application.NewRGB(242, 243, 245), // matches --bg-page in style.css
+		DevToolsEnabled:  false,
+	})
+}
+
 // main initialises the DSH service, refreshes the initial status, then
 // creates the Wails application. When DSH web is already running the main
 // window is created directly pointing at the DSH URL so the user never sees
@@ -26,8 +54,10 @@ var appIcon []byte
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
-	// 1. Create the service.
-	service := NewDSHService()
+	// 1. Load settings and create the services.
+	settingsStore := NewSettingsStore()
+	service := NewDSHService(settingsStore)
+	settingsService := NewSettingsService(settingsStore)
 	defer service.ServiceShutdown()
 
 	// 2. Refresh the initial status (dsh executable + web probe).
@@ -50,6 +80,7 @@ func main() {
 		Icon:        appIcon,
 		Services: []application.Service{
 			application.NewService(service),
+			application.NewService(settingsService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
@@ -113,6 +144,9 @@ func main() {
 	trayMenu := application.NewMenu()
 	trayMenu.Add("显示主界面").OnClick(func(ctx *application.Context) {
 		showMainWindow()
+	})
+	trayMenu.Add("应用设置").OnClick(func(ctx *application.Context) {
+		openSettingsWindow(app)
 	})
 	trayMenu.AddSeparator()
 	trayMenu.Add("退出应用").OnClick(func(ctx *application.Context) {

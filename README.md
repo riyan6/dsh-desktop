@@ -34,6 +34,19 @@ DSH Desktop (Wails 原生窗口)
 - 从 dsh 输出解析出的 URL 只允许 loopback（`127.0.0.1` / `localhost` / `::1`），
   杜绝 WebView 被导航到任意网站。
 
+## 应用设置（托盘）
+
+系统托盘菜单提供 **"应用设置"** 入口，点击会弹出独立的设置窗口：
+
+- **DSH 启动命令**（第一项设置）：显示并编辑拉起 DSH 的完整命令，默认
+  `dsh web`。第一个词是程序名（`dsh` 走检测规则，其它裸名走 PATH，也可以
+  写完整路径），其余作为参数原样传递。命令里的 `--port` 会同步改变就绪
+  探测地址（如 `dsh web --port 3000` → 探测 `http://127.0.0.1:3000/`），
+  保证"已在运行"检测对自定义端口同样正确。
+- 设置持久化在用户配置目录（Windows `%AppData%\dsh-desktop\settings.json`，
+  macOS `~/Library/Application Support/dsh-desktop/settings.json`），保存后
+  下次启动 DSH 时生效；配置损坏或缺失时自动回退默认值。
+
 ## 技术栈
 
 | 部分 | 技术 |
@@ -41,7 +54,7 @@ DSH Desktop (Wails 原生窗口)
 | 桌面框架 | Wails v3 (`github.com/wailsapp/wails/v3/...`) |
 | 后端 | Go（标准库为主：os/exec、net/http、net/url、regexp、sync、time） |
 | 前端 | Vanilla TypeScript + Vite + HTML + CSS |
-| UI 库 | 无（纯 CSS，系统字体，支持深浅色） |
+| UI 库 | 无（纯 CSS，系统字体，浅色 DSH 风格主题） |
 
 不使用 React / Vue / Svelte / Electron / Tauri / iframe / 反向代理。
 
@@ -229,6 +242,9 @@ echo 'export DSH_PATH=/opt/homebrew/bin/dsh' >> ~/.zshrc
 dsh-desktop/
 ├── main.go                 # 入口：初始化顺序见 dev.md §24
 ├── dsh_service.go          # DSHService：状态机、StartDSH、退出清理
+├── settings.go             # SettingsStore：设置持久化（settings.json）
+├── settings_service.go     # SettingsService：暴露 GetSettings/SaveSettings
+├── launch_command.go       # 启动命令解析、程序解析、探测 URL 推导
 ├── dsh_detect.go           # findDSHExecutable 通用逻辑
 ├── dsh_detect_windows.go   # Windows 变体检测
 ├── dsh_detect_darwin.go    # macOS 常见路径 + shell 查询
@@ -261,6 +277,7 @@ dsh-desktop/
 - [ ] Windows：dsh 已安装未启动 → 点击启动，无 cmd 黑框，窗口变为 DSH 页面
 - [ ] Windows：dsh 已在 Terminal 运行 → 直接显示 DSH 页面
 - [ ] Windows：退出应用只终止自己启动的 dsh
+- [ ] Windows：托盘"应用设置"打开设置窗口，修改启动命令（含 --port）后下次启动生效
 - [ ] macOS Apple Silicon：Finder 双击 .app 能发现 /opt/homebrew/bin/dsh
 - [ ] macOS Intel：Finder 双击 .app 能发现 /usr/local/bin/dsh
 - [ ] macOS：WKWebView 能访问 http://127.0.0.1:3080/

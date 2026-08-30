@@ -32,12 +32,13 @@ const (
 
 // DSHStatus is the JSON status pushed to the frontend.
 type DSHStatus struct {
-	Installed  bool   `json:"installed"`
-	Running    bool   `json:"running"`
-	Starting   bool   `json:"starting"`
-	Executable string `json:"executable"`
-	URL        string `json:"url"`
-	Message    string `json:"message"`
+	Installed     bool   `json:"installed"`
+	Running       bool   `json:"running"`
+	Starting      bool   `json:"starting"`
+	Executable    string `json:"executable"`
+	URL           string `json:"url"`
+	Message       string `json:"message"`
+	LaunchCommand string `json:"launchCommand"`
 }
 
 // StartResult is returned by StartDSH.
@@ -113,11 +114,17 @@ type DSHService struct {
 	// to probeDSHWeb and is overridable in tests so the state machine can
 	// be exercised without touching real ports.
 	probeFn func(url string) bool
+
+	// settings is the shared settings store (nil in tests → defaults).
+	// It provides the configured launch command.
+	settings *SettingsStore
 }
 
-// NewDSHService creates the service with an empty initial state.
-func NewDSHService() *DSHService {
+// NewDSHService creates the service. settings may be nil, in which case
+// the default launch command is used (tests rely on this).
+func NewDSHService(settings *SettingsStore) *DSHService {
 	return &DSHService{
+		settings:     settings,
 		currentURL:   DefaultDSHURL,
 		logBuffer:    NewSafeBuffer(logBufferMaxLines),
 		readyTimeout: startReadyTimeout,
@@ -150,6 +157,22 @@ func (s *DSHService) GetStatus() DSHStatus {
 	return s.statusLocked()
 }
 
+// launchCommand returns the configured launch command, defaulting to
+// defaultLaunchCommand when no settings store is configured.
+func (s *DSHService) launchCommand() string {
+	if s.settings == nil {
+		return defaultLaunchCommand
+	}
+	return s.settings.LaunchCommand()
+}
+
+// defaultProbeURL derives the URL the configured launch command is
+// expected to serve on: a --port flag in the command overrides the
+// default, keeping "already running" detection correct for custom ports.
+func (s *DSHService) defaultProbeURL() string {
+	return probeURLFromCommand(s.launchCommand())
+}
+
 func (s *DSHService) statusLocked() DSHStatus {
 	msg := ""
 	switch {
@@ -163,12 +186,13 @@ func (s *DSHService) statusLocked() DSHStatus {
 		msg = "DSH Web 尚未运行"
 	}
 	return DSHStatus{
-		Installed:  s.installed,
-		Running:    s.running,
-		Starting:   s.starting,
-		Executable: s.executable,
-		URL:        s.currentURL,
-		Message:    msg,
+		Installed:     s.installed,
+		Running:       s.running,
+		Starting:      s.starting,
+		Executable:    s.executable,
+		URL:           s.currentURL,
+		Message:       msg,
+		LaunchCommand: s.launchCommand(),
 	}
 }
 
@@ -192,9 +216,9 @@ func (s *DSHService) RefreshStatus() DSHStatus {
 	executable, err := findDSHExecutable()
 	installed := err == nil
 
-	// 2. Probe the web service.
-	running := s.probeFn(DefaultDSHURL)
-	url := DefaultDSHURL
+	// 2. Probe the web service (URL derived from the launch command).
+	url := s.defaultProbeURL()
+	running := s.probeFn(url)
 
 	s.mu.Lock()
 	s.installed = installed
@@ -268,14 +292,15 @@ func (s *DSHService) StartDSH() StartResult {
 
 	// 2. Re-probe in case someone started dsh web in a terminal since we
 	//    last checked. If it is up now, do not start a second process.
-	if s.probeFn(DefaultDSHURL) {
+	probeURL := s.defaultProbeURL()
+	if s.probeFn(probeURL) {
 		s.mu.Lock()
 		s.running = true
-		s.currentURL = DefaultDSHURL
+		s.currentURL = probeURL
 		s.mu.Unlock()
 		slog.Info("DSH already running; navigating without starting a new process")
-		s.navigateMainWindow(DefaultDSHURL)
-		return StartResult{Success: true, URL: DefaultDSHURL}
+		s.navigateMainWindow(probeURL)
+		return StartResult{Success: true, URL: probeURL}
 	}
 
 	// 3. Re-attach to a process we already launched and that is still
@@ -286,7 +311,7 @@ func (s *DSHService) StartDSH() StartResult {
 		slog.Info("previously launched dsh still starting; waiting for it instead of launching another process")
 	} else {
 		var err error
-		proc, err = launchDSHWebFn(s, executable)
+		proc, err = launchDSHWebFn(s)
 		if err != nil {
 			slog.Error("DSH startup failed", "error", err)
 			return StartResult{Success: false, Error: err.Error()}
@@ -332,16 +357,32 @@ func (s *DSHService) StartDSH() StartResult {
 	}
 }
 
-// launchDSHWeb starts the dsh web process, captures its output, records it
-// as the owned process and starts the readiness monitor goroutine. It does
-// NOT wait for readiness — waiting (with a timeout, and re-attaching on
-// retry) is StartDSH's job.
+// launchDSHWeb starts the DSH web process using the configured launch
+// command (settings → "dsh web" by default), captures its output, records
+// it as the owned process and starts the readiness monitor goroutine. It
+// does NOT wait for readiness — waiting (with a timeout, and re-attaching
+// on retry) is StartDSH's job.
 //
 // It is a method so tests can replace it via launchDSHWebFn.
-func (s *DSHService) launchDSHWeb(executable string) (*dshProcess, error) {
-	// Build the command.
-	cmd := exec.Command(executable, "web")
-	configureDSHProcess(cmd, executable)
+func (s *DSHService) launchDSHWeb() (*dshProcess, error) {
+	// 1. Parse the configured launch command into program + args.
+	tokens, err := parseCommandLine(s.launchCommand())
+	if err != nil {
+		return nil, fmt.Errorf("启动命令无效 (%q): %w", s.launchCommand(), err)
+	}
+	program, args := tokens[0], tokens[1:]
+
+	// 2. Resolve the program to an executable path. Path-like values are
+	//    used as-is; bare names go through the detection chain so .cmd
+	//    shims and DSH_PATH keep working.
+	resolved, err := resolveLaunchProgram(program)
+	if err != nil {
+		return nil, fmt.Errorf("无法解析启动命令: %w", err)
+	}
+
+	// 3. Build the command.
+	cmd := exec.Command(resolved)
+	configureDSHProcess(cmd, resolved, args)
 
 	// Capture stdout/stderr into a thread-safe buffer. Both streams are
 	// consumed by goroutines so the pipe never blocks dsh.
@@ -356,7 +397,7 @@ func (s *DSHService) launchDSHWeb(executable string) (*dshProcess, error) {
 	}
 
 	// Start the process.
-	slog.Info("starting dsh web", "executable", executable)
+	slog.Info("starting dsh web", "executable", resolved, "args", args)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 dsh web 失败: %v", err)
 	}
@@ -461,7 +502,7 @@ func (s *DSHService) awaitDSHReady(proc *dshProcess) (string, error) {
 		}
 
 		// 3. Probe the best-known URL.
-		probeURL := DefaultDSHURL
+		probeURL := s.defaultProbeURL()
 		if detectedURL != "" {
 			probeURL = detectedURL
 		}

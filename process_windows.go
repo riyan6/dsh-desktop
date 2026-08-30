@@ -24,10 +24,10 @@ import (
 //     Windows batch shims (npm-style .cmd files) work correctly.
 //   - No console window may appear, so the child process is created with
 //     CREATE_NO_WINDOW.
-func configureDSHProcess(cmd *exec.Cmd, executable string) {
+func configureDSHProcess(cmd *exec.Cmd, executable string, args []string) {
 	lower := strings.ToLower(executable)
 	if strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat") {
-		// cmd.exe /c dsh.cmd web
+		// cmd.exe /c dsh.cmd <args...>
 		comspec := os.Getenv("COMSPEC")
 		if comspec == "" {
 			if path, err := exec.LookPath("cmd.exe"); err == nil {
@@ -41,9 +41,9 @@ func configureDSHProcess(cmd *exec.Cmd, executable string) {
 			}
 		}
 		cmd.Path = comspec
-		cmd.Args = []string{comspec, "/c", executable, "web"}
+		cmd.Args = append([]string{comspec, "/c", executable}, args...)
 	} else {
-		cmd.Args = []string{executable, "web"}
+		cmd.Args = append([]string{executable}, args...)
 	}
 
 	// Ensure executable's directory is in PATH for dependent runtimes (e.g. node)

@@ -11,6 +11,20 @@ export interface DSHStatus {
     "executable": string;
     "url": string;
     "message": string;
+    "launchCommand": string;
+}
+
+/**
+ * Settings holds the user-editable application settings persisted to disk.
+ */
+export interface Settings {
+    /**
+     * LaunchCommand is the full command line used to start the DSH web
+     * service, e.g. "dsh web" or "dsh web --port 3000". The first token
+     * is resolved like the dsh executable (DSH_PATH, PATH, platform
+     * variants); the remaining tokens are passed as arguments.
+     */
+    "launchCommand": string;
 }
 
 /**

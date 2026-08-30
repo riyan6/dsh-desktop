@@ -19,8 +19,8 @@ import (
 // In addition, we inject a rich PATH containing the executable's directory
 // (e.g. nvm node directory) and all standard bin paths, ensuring shebangs like
 // #!/usr/bin/env node resolve cleanly when launched from Finder.
-func configureDSHProcess(cmd *exec.Cmd, executable string) {
-	cmd.Args = []string{executable, "web"}
+func configureDSHProcess(cmd *exec.Cmd, executable string, args []string) {
+	cmd.Args = append([]string{executable}, args...)
 	// Start the child in a new process group (setsid). A positive
 	// Setpgid value makes the child the group leader.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

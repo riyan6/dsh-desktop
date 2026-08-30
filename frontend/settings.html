@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+    <title>设置 - DeepSeek Harness Desktop</title>
+    <link rel="stylesheet" href="/src/style.css"/>
+</head>
+<body>
+<div class="settings-stage">
+    <div class="settings-dialog">
+        <header class="settings-header">
+            <h1 class="settings-header-title">设置</h1>
+            <button id="btn-open-config" class="btn-outline">打开配置文件</button>
+        </header>
+
+        <div class="settings-body">
+            <!-- Left navigation -->
+            <nav class="settings-nav">
+                <button class="settings-nav-item active" data-page="general">
+                    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                    <span>通用设置</span>
+                </button>
+                <button class="settings-nav-item" data-page="about">
+                    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                    <span>关于</span>
+                </button>
+            </nav>
+
+            <!-- Right panels -->
+            <section class="settings-panel" id="page-general">
+                <div class="settings-block">
+                    <div class="settings-row-title">DSH 启动命令</div>
+                    <div class="settings-row-desc">
+                        应用使用这条命令在后台拉起 DSH Web 服务。第一个词是程序名：<code>dsh</code>
+                        会按检测规则解析（DSH_PATH → PATH → 常见安装位置），其余部分原样作为参数传递。
+                        命令中的 <code>--port</code> 会同步改变就绪探测地址，保存后下次启动 DSH 时生效。
+                    </div>
+                    <div class="settings-command-row">
+                        <input id="launch-command-input" class="settings-text-input" type="text"
+                               spellcheck="false" autocomplete="off" placeholder="dsh web"/>
+                        <button id="btn-save" class="btn-brand">保存</button>
+                        <button id="btn-reset" class="btn-outline">恢复默认</button>
+                    </div>
+                    <div class="settings-feedback" id="settings-feedback" hidden></div>
+                </div>
+            </section>
+
+            <section class="settings-panel" id="page-about" hidden>
+                <div class="settings-row">
+                    <div class="settings-row-info">
+                        <div class="settings-row-title">应用名称</div>
+                    </div>
+                    <div class="settings-row-control">
+                        <span class="settings-value">DeepSeek Harness Desktop</span>
+                    </div>
+                </div>
+                <div class="settings-row">
+                    <div class="settings-row-info">
+                        <div class="settings-row-title">版本</div>
+                    </div>
+                    <div class="settings-row-control">
+                        <span class="settings-value">0.1.0</span>
+                    </div>
+                </div>
+                <div class="settings-row">
+                    <div class="settings-row-info">
+                        <div class="settings-row-title">检测到的 DSH</div>
+                        <div class="settings-row-desc">当前系统中探测到的 dsh 可执行文件路径</div>
+                    </div>
+                    <div class="settings-row-control">
+                        <span class="settings-value" id="about-dsh-path">未检测到</span>
+                    </div>
+                </div>
+                <div class="settings-row">
+                    <div class="settings-row-info">
+                        <div class="settings-row-title">就绪探测地址</div>
+                        <div class="settings-row-desc">应用判断 DSH Web 是否就绪所探测的地址</div>
+                    </div>
+                    <div class="settings-row-control">
+                        <span class="settings-value" id="about-probe-url">-</span>
+                    </div>
+                </div>
+            </section>
+        </div>
+    </div>
+</div>
+
+<script type="module" src="/src/settings.ts"></script>
+</body>
+</html>

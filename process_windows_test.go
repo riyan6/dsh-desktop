@@ -17,13 +17,19 @@ func TestConfigureDSHProcess_CmdWrapper(t *testing.T) {
 		t.Fatalf("failed to create fake script: %v", err)
 	}
 
-	configureDSHProcess(cmd, fakeScript)
+	configureDSHProcess(cmd, fakeScript, []string{"web", "--port", "3000"})
 
 	if !filepath.IsAbs(cmd.Path) && !strings.HasSuffix(strings.ToLower(cmd.Path), ".exe") {
 		t.Fatalf("expected cmd.Path to be an absolute path to cmd.exe, got: %s", cmd.Path)
 	}
-	if len(cmd.Args) < 4 || cmd.Args[1] != "/c" || cmd.Args[2] != fakeScript || cmd.Args[3] != "web" {
+	want := []string{cmd.Args[0], "/c", fakeScript, "web", "--port", "3000"}
+	if len(cmd.Args) != len(want) {
 		t.Fatalf("unexpected cmd.Args: %v", cmd.Args)
+	}
+	for i := range want {
+		if cmd.Args[i] != want[i] {
+			t.Fatalf("cmd.Args = %v, want %v", cmd.Args, want)
+		}
 	}
 }
 
@@ -34,7 +40,7 @@ func TestConfigureDSHProcess_Exe(t *testing.T) {
 		t.Fatalf("failed to create fake exe: %v", err)
 	}
 
-	configureDSHProcess(cmd, fakeExe)
+	configureDSHProcess(cmd, fakeExe, []string{"web"})
 
 	if len(cmd.Args) != 2 || cmd.Args[0] != fakeExe || cmd.Args[1] != "web" {
 		t.Fatalf("unexpected cmd.Args for exe: %v", cmd.Args)

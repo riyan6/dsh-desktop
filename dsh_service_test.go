@@ -15,7 +15,7 @@ func neverProbe() func(string) bool {
 }
 
 func TestDSHStatus_NotInstalled(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.mu.Lock()
 	s.installed = false
 	s.running = false
@@ -35,7 +35,7 @@ func TestDSHStatus_NotInstalled(t *testing.T) {
 }
 
 func TestDSHStatus_Stopped(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.mu.Lock()
 	s.installed = true
 	s.running = false
@@ -56,7 +56,7 @@ func TestDSHStatus_Stopped(t *testing.T) {
 }
 
 func TestDSHStatus_Running(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.mu.Lock()
 	s.installed = true
 	s.running = true
@@ -74,7 +74,7 @@ func TestDSHStatus_Running(t *testing.T) {
 }
 
 func TestDSHStatus_Starting(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.mu.Lock()
 	s.installed = true
 	s.running = false
@@ -90,7 +90,7 @@ func TestDSHStatus_Starting(t *testing.T) {
 // TestStartDSH_ConcurrentCalls verifies that many concurrent StartDSH
 // calls only ever launch one process. We stub launchDSHWeb with a counter.
 func TestStartDSH_ConcurrentCalls(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.readyTimeout = 2 * time.Second
 	s.probeFn = neverProbe()
 	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
@@ -98,7 +98,7 @@ func TestStartDSH_ConcurrentCalls(t *testing.T) {
 	var mu sync.Mutex
 	launchCount := 0
 	oldLaunch := launchDSHWebFn
-	launchDSHWebFn = func(svc *DSHService, exe string) (*dshProcess, error) {
+	launchDSHWebFn = func(svc *DSHService) (*dshProcess, error) {
 		mu.Lock()
 		launchCount++
 		mu.Unlock()
@@ -143,13 +143,13 @@ func TestStartDSH_ConcurrentCalls(t *testing.T) {
 // TestStartDSH_AlreadyRunningDoesNotLaunch verifies that when the web
 // service is already reachable, StartDSH does not launch a new process.
 func TestStartDSH_AlreadyRunningDoesNotLaunch(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.probeFn = func(url string) bool { return true } // already running
 	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
 
 	launched := false
 	oldLaunch := launchDSHWebFn
-	launchDSHWebFn = func(svc *DSHService, exe string) (*dshProcess, error) {
+	launchDSHWebFn = func(svc *DSHService) (*dshProcess, error) {
 		launched = true
 		return newFakeDSHProcess(), nil
 	}
@@ -172,7 +172,7 @@ func TestStartDSH_AlreadyRunningDoesNotLaunch(t *testing.T) {
 //  2. a retry while that process is still booting re-attaches to it
 //     instead of launching a second dsh process.
 func TestStartDSH_TimeoutKeepsProcessAndRetryReattaches(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.readyTimeout = 150 * time.Millisecond
 	s.probeFn = neverProbe()
 	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
@@ -180,7 +180,7 @@ func TestStartDSH_TimeoutKeepsProcessAndRetryReattaches(t *testing.T) {
 	var mu sync.Mutex
 	launchCount := 0
 	oldLaunch := launchDSHWebFn
-	launchDSHWebFn = func(svc *DSHService, exe string) (*dshProcess, error) {
+	launchDSHWebFn = func(svc *DSHService) (*dshProcess, error) {
 		mu.Lock()
 		launchCount++
 		mu.Unlock()
@@ -215,7 +215,7 @@ func TestStartDSH_TimeoutKeepsProcessAndRetryReattaches(t *testing.T) {
 // the background monitor keeps waiting and flips the service to running
 // once the endpoint finally responds — even though nobody clicked retry.
 func TestStartDSH_TimeoutAutoRecovers(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.readyTimeout = 100 * time.Millisecond
 	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
 
@@ -227,7 +227,7 @@ func TestStartDSH_TimeoutAutoRecovers(t *testing.T) {
 	}
 
 	oldLaunch := launchDSHWebFn
-	launchDSHWebFn = func(svc *DSHService, exe string) (*dshProcess, error) {
+	launchDSHWebFn = func(svc *DSHService) (*dshProcess, error) {
 		// Real monitor, fake process: no exit signal ever arrives.
 		proc := newFakeDSHProcess()
 		go svc.monitorDSHProcess(proc)
@@ -250,8 +250,55 @@ func TestStartDSH_TimeoutAutoRecovers(t *testing.T) {
 	t.Fatal("monitor did not flip the service to running after the timeout")
 }
 
+// TestDefaultProbeURL_FollowsLaunchCommand verifies that a --port flag in
+// the configured launch command changes the URL the service probes.
+func TestDefaultProbeURL_FollowsLaunchCommand(t *testing.T) {
+	store := newTestSettingsStore(t)
+	if _, err := store.Save(Settings{LaunchCommand: "dsh web --port 3000"}); err != nil {
+		t.Fatalf("Save returned error: %v", err)
+	}
+
+	s := NewDSHService(store)
+	if got := s.defaultProbeURL(); got != "http://127.0.0.1:3000/" {
+		t.Errorf("defaultProbeURL = %q, want http://127.0.0.1:3000/", got)
+	}
+}
+
+// TestStartDSH_AlreadyRunningUsesCommandPort verifies the already-running
+// detection probes the URL derived from the launch command, so a DSH
+// started on a custom port is recognized instead of double-started.
+func TestStartDSH_AlreadyRunningUsesCommandPort(t *testing.T) {
+	store := newTestSettingsStore(t)
+	if _, err := store.Save(Settings{LaunchCommand: "dsh web --port 3000"}); err != nil {
+		t.Fatalf("Save returned error: %v", err)
+	}
+
+	s := NewDSHService(store)
+	s.probeFn = func(url string) bool { return url == "http://127.0.0.1:3000/" }
+	t.Setenv(dshEnvPath, fakeDSHExecutable(t))
+
+	launched := false
+	oldLaunch := launchDSHWebFn
+	launchDSHWebFn = func(svc *DSHService) (*dshProcess, error) {
+		launched = true
+		return newFakeDSHProcess(), nil
+	}
+	defer func() { launchDSHWebFn = oldLaunch }()
+
+	res := s.StartDSH()
+	if !res.Success {
+		t.Fatalf("StartDSH = %+v, want success", res)
+	}
+	if res.URL != "http://127.0.0.1:3000/" {
+		t.Errorf("URL = %q, want http://127.0.0.1:3000/", res.URL)
+	}
+	if launched {
+		t.Error("launchDSHWeb called although DSH was already running on the custom port")
+	}
+}
+
 func TestAwaitDSHReady_ProcessExitsImmediately(t *testing.T) {
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.probeFn = neverProbe()
 
 	proc := newFakeDSHProcess()
@@ -285,7 +332,7 @@ func TestAwaitDSHReady_DetectsURL(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer srv.Close()
 
-	s := NewDSHService()
+	s := NewDSHService(nil)
 	s.probeFn = func(url string) bool { return url == srv.URL }
 
 	proc := newFakeDSHProcess()

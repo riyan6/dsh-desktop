@@ -6,11 +6,11 @@ version: '3'
 # This information is used to generate the build assets.
 info:
   companyName: "DSH" # The name of the company
-  productName: "DeepSeek Harness Desktop" # The name of the application
+  productName: "Deepseek Harness Desktop" # The name of the application
   productIdentifier: "com.dsh.desktop" # The unique product identifier
-  description: "DeepSeek Harness Desktop - Wails wrapper for the DSH Web UI" # The application description
+  description: "Deepseek Harness Desktop - Wails wrapper for the DSH Web UI" # The application description
   copyright: "(c) 2025, DSH" # Copyright text
-  comments: "DeepSeek Harness Desktop" # Comments
+  comments: "Deepseek Harness Desktop" # Comments
   version: "0.1.0" # The application version
   # cfBundleIconName: "appicon" # The macOS icon name in Assets.car icon bundles (optional)
   #                               # Should match the name of your .icon file without the extension

@@ -1,6 +1,6 @@
-// DeepSeek Harness Desktop - Bootstrap Controller
+// Deepseek Harness Desktop - Bootstrap Controller
 //
-// Minimal launch screen: DeepSeek whale logo with a breathing animation,
+// Minimal launch screen: Deepseek whale logo with a breathing animation,
 // a startup status line below it, and restart buttons that only appear
 // when startup fails.
 

@@ -4,6 +4,7 @@ import (
 	"embed"
 	"log/slog"
 	"os"
+	"runtime"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -18,6 +19,9 @@ var assets embed.FS
 
 //go:embed build/appicon.png
 var appIcon []byte
+
+//go:embed build/tray-whale.png
+var trayIcon []byte
 
 // settingsWindowName is the unique window name of the settings window, used
 // with WindowManager.GetByName to reuse a still-open settings window.
@@ -36,7 +40,7 @@ func openSettingsWindow(app *application.App) {
 	}
 	app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             settingsWindowName,
-		Title:            "应用设置 - DeepSeek Harness Desktop",
+		Title:            "应用设置 - Deepseek Harness Desktop",
 		Width:            780,
 		Height:           620,
 		MinWidth:         620,
@@ -75,8 +79,8 @@ func main() {
 
 	// 4. Create the application.
 	app := application.New(application.Options{
-		Name:        "DeepSeek Harness Desktop",
-		Description: "DeepSeek Harness Desktop - Wails wrapper for the DSH Web UI",
+		Name:        "Deepseek Harness Desktop",
+		Description: "Deepseek Harness Desktop - Wails wrapper for the DSH Web UI",
 		Icon:        appIcon,
 		Services: []application.Service{
 			application.NewService(service),
@@ -110,16 +114,16 @@ func main() {
 
 	// 5. Create the main window.
 	mainWindow := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:     "DeepSeek Harness Desktop",
+		Title:     "Deepseek Harness Desktop",
 		Width:     1280,
 		Height:    800,
 		MinWidth:  900,
 		MinHeight: 600,
-		// Keep the native system title bar (no frameless window).
+		// Standard title bar prevents overlap with website logo (traffic lights vs Deepseek logo).
 		URL:              initialURL,
 		BackgroundColour: application.NewRGB(255, 255, 255),
 		Mac: application.MacWindow{
-			TitleBar: application.MacTitleBarHiddenInset,
+			TitleBar: application.MacTitleBarDefault,
 		},
 		// The bootstrap page is the only page that may need devtools;
 		// the DSH web page itself is a remote origin.
@@ -134,10 +138,18 @@ func main() {
 		mainWindow.Restore()
 	}
 
-	// 6. Create system tray.
+	// 6. Create system tray. On macOS the tray icon should be a monochrome
+	// template image (black on transparent); the system tints it to match
+	// the menu bar (light/dark). The main app icon (color, rounded) looks
+	// like a dock tile with a white background in the menu bar.
+	// Windows ignores SetTemplateIcon, so fall back to the full-color icon there.
 	tray := app.SystemTray.New()
-	tray.SetIcon(appIcon)
-	tray.SetTooltip("DeepSeek Harness Desktop")
+	if runtime.GOOS == "darwin" {
+		tray.SetTemplateIcon(trayIcon)
+	} else {
+		tray.SetIcon(appIcon)
+	}
+	tray.SetTooltip("Deepseek Harness Desktop")
 	tray.OnClick(showMainWindow)
 	tray.OnDoubleClick(showMainWindow)
 

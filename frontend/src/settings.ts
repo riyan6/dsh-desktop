@@ -1,4 +1,4 @@
-// DeepSeek Harness Desktop - Settings Page Controller
+// Deepseek Harness Desktop - Settings Page Controller
 //
 // DSH-style settings dialog: left navigation (general / about), right
 // rows. Displays and edits application settings (currently: the DSH

@@ -76,3 +76,28 @@ func TestNormalizeDSHURL(t *testing.T) {
 		}
 	}
 }
+
+func TestURLHasToken(t *testing.T) {
+	with := []string{
+		"http://127.0.0.1:3080/?token=hlHqCUvZ-BaRihzrQYsJi3FUjqdZQ2JKJxKBmTE-GAs",
+		"http://localhost:3080/?token=abc",
+		"http://127.0.0.1:3080/path?x=1&token=abc",
+	}
+	for _, u := range with {
+		if !urlHasToken(u) {
+			t.Errorf("urlHasToken(%q) = false, want true", u)
+		}
+	}
+	without := []string{
+		"",
+		"http://127.0.0.1:3080/",
+		"http://127.0.0.1:3080/?foo=bar",
+		"http://127.0.0.1:3080/?token=", // empty token
+		"not a url",
+	}
+	for _, u := range without {
+		if urlHasToken(u) {
+			t.Errorf("urlHasToken(%q) = true, want false", u)
+		}
+	}
+}

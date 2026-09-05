@@ -31,8 +31,11 @@ export function GetStatus(): $CancellablePromise<$models.DSHStatus> {
  *  1. find dsh executable
  *  2. probe DSH URL
  * 
- * If a refresh discovers the DSH web server is now up, it navigates the
- * main window to the DSH URL.
+ * If a refresh discovers a usable DSH web server, it navigates the main
+ * window to the DSH URL. An endpoint that answers 401 (dsh web running
+ * with browser auth but no known launch token) is reported as NOT running
+ * so the caller's next StartDSH takes the instance over instead of
+ * navigating the WebView into the authentication error page.
  */
 export function RefreshStatus(): $CancellablePromise<$models.DSHStatus> {
     return $Call.ByID(3342957443);

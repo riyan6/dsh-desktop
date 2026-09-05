@@ -28,6 +28,13 @@ const (
 
 	// logBufferMaxLines caps how much dsh output we keep in memory.
 	logBufferMaxLines = 200
+
+	// bareOriginGraceTimeout is how long the bare origin URL must keep
+	// answering without a 401 before the readiness loop trusts it as a
+	// tokenless (old dsh) endpoint. dsh web's HTTP server listens before
+	// its auth plugin mounts, so a short success streak during boot is not
+	// trustworthy.
+	bareOriginGraceTimeout = 15 * time.Second
 )
 
 // DSHStatus is the JSON status pushed to the frontend.
@@ -95,6 +102,20 @@ type DSHService struct {
 	running   bool
 	starting  bool
 
+	// authLocked records that a dsh web endpoint is reachable but answered
+	// 401: it is running with browser auth and this app does not know its
+	// launch token, so the WebView must not navigate to it. StartDSH takes
+	// such an instance over by terminating and relaunching it.
+	authLocked bool
+
+	// sawAuthChallenge records that a dsh web endpoint answered 401 with
+	// its fixed auth message at least once. Once set, the readiness logic
+	// stops accepting the bare origin URL: dsh web's HTTP server starts
+	// listening BEFORE its auth plugin mounts, so a bare-URL success during
+	// boot is not trustworthy and the tokenized URL from dsh's output must
+	// be awaited instead.
+	sawAuthChallenge bool
+
 	// owned is the dsh process this app started (nil when dsh was already
 	// running before the app launched, or when not started yet). It stays
 	// set after a successful start so app exit still cleans the process
@@ -110,10 +131,16 @@ type DSHService struct {
 	// defaults to startReadyTimeout and is overridable in tests.
 	readyTimeout time.Duration
 
+	// bareOriginGrace is how long the bare origin URL must keep answering
+	// without a 401 before the readiness loop accepts it without a launch
+	// token (old dsh builds without browser auth). It defaults to
+	// bareOriginGraceTimeout and is overridable in tests.
+	bareOriginGrace time.Duration
+
 	// probeFn is the HTTP probe used by the readiness logic. It defaults
-	// to probeDSHWeb and is overridable in tests so the state machine can
-	// be exercised without touching real ports.
-	probeFn func(url string) bool
+	// to probeDSHWebDetailed and is overridable in tests so the state
+	// machine can be exercised without touching real ports.
+	probeFn func(url string) probeResult
 
 	// settings is the shared settings store (nil in tests → defaults).
 	// It provides the configured launch command.
@@ -127,8 +154,9 @@ func NewDSHService(settings *SettingsStore) *DSHService {
 		settings:     settings,
 		currentURL:   DefaultDSHURL,
 		logBuffer:    NewSafeBuffer(logBufferMaxLines),
-		readyTimeout: startReadyTimeout,
-		probeFn:      probeDSHWeb,
+		readyTimeout:     startReadyTimeout,
+		bareOriginGrace:  bareOriginGraceTimeout,
+		probeFn:          probeDSHWebDetailed,
 	}
 }
 
@@ -182,6 +210,8 @@ func (s *DSHService) statusLocked() DSHStatus {
 		msg = "正在启动 DSH Web..."
 	case s.running:
 		msg = "DSH Web 正在运行"
+	case s.authLocked:
+		msg = "DSH Web 已在运行，但缺少访问令牌，即将重启以接管服务"
 	default:
 		msg = "DSH Web 尚未运行"
 	}
@@ -200,8 +230,11 @@ func (s *DSHService) statusLocked() DSHStatus {
 //  1. find dsh executable
 //  2. probe DSH URL
 //
-// If a refresh discovers the DSH web server is now up, it navigates the
-// main window to the DSH URL.
+// If a refresh discovers a usable DSH web server, it navigates the main
+// window to the DSH URL. An endpoint that answers 401 (dsh web running
+// with browser auth but no known launch token) is reported as NOT running
+// so the caller's next StartDSH takes the instance over instead of
+// navigating the WebView into the authentication error page.
 func (s *DSHService) RefreshStatus() DSHStatus {
 	s.mu.Lock()
 	// A refresh while starting is pointless: return current state.
@@ -218,7 +251,27 @@ func (s *DSHService) RefreshStatus() DSHStatus {
 
 	// 2. Probe the web service (URL derived from the launch command).
 	url := s.defaultProbeURL()
-	running := s.probeFn(url)
+	probe := s.probeWithNote(url)
+
+	// A tokenized URL remembered from an earlier start in this session may
+	// still authenticate against the running dsh process.
+	s.mu.Lock()
+	knownURL := s.currentURL
+	s.mu.Unlock()
+	knownURLUsable := urlHasToken(knownURL) && probeURLAuthorized(s.probeFn, knownURL)
+
+	running := probe.reachable && (!probe.unauthorized || knownURLUsable)
+	authLocked := probe.reachable && probe.unauthorized && !knownURLUsable
+
+	// Navigate to the bare origin only when it needs no launch token;
+	// otherwise the WebView would land on dsh's authentication error page.
+	navigateURL := ""
+	switch {
+	case running && !probe.unauthorized:
+		navigateURL = url
+	case running:
+		navigateURL = knownURL
+	}
 
 	s.mu.Lock()
 	s.installed = installed
@@ -229,7 +282,12 @@ func (s *DSHService) RefreshStatus() DSHStatus {
 		s.logBuffer.Reset()
 	}
 	s.running = running
-	s.currentURL = url
+	s.authLocked = authLocked
+	// Keep the tokenized currentURL when the service is usable only through
+	// it; otherwise remember the plain probe URL.
+	if !running || !probe.unauthorized {
+		s.currentURL = url
+	}
 	st := s.statusLocked()
 	s.mu.Unlock()
 
@@ -238,17 +296,37 @@ func (s *DSHService) RefreshStatus() DSHStatus {
 	} else {
 		slog.Info("DSH executable not detected")
 	}
-	if running {
+	if authLocked {
+		slog.Info("DSH endpoint reachable but requires the launch token", "url", url)
+	} else if running {
 		slog.Info("DSH endpoint reachable", "url", url)
 	} else {
 		slog.Info("DSH endpoint not reachable", "url", url)
 	}
 
 	// If the web service is already up, jump straight to it.
-	if running {
-		s.navigateMainWindow(url)
+	if navigateURL != "" {
+		s.navigateMainWindow(navigateURL)
 	}
 	return st
+}
+
+// probeURLAuthorized reports whether the probe of url succeeds without the
+// launch-token challenge, i.e. the WebView could load it directly.
+func probeURLAuthorized(probeFn func(url string) probeResult, url string) bool {
+	probe := probeFn(url)
+	return probe.reachable && !probe.unauthorized
+}
+
+// probeWithNote probes the URL and records dsh web's 401 auth challenge
+// when it is observed, so later readiness decisions can require the
+// tokenized URL.
+func (s *DSHService) probeWithNote(url string) probeResult {
+	probe := s.probeFn(url)
+	if probe.dshUnauthorized {
+		s.noteAuthChallenge()
+	}
+	return probe
 }
 
 // StartDSH launches dsh web if it is not already running.
@@ -270,6 +348,7 @@ func (s *DSHService) StartDSH() StartResult {
 	}
 	// Mark as starting before releasing the lock.
 	s.starting = true
+	s.authLocked = false
 	s.mu.Unlock()
 
 	// Ensure we reset the starting flag on every path.
@@ -291,16 +370,47 @@ func (s *DSHService) StartDSH() StartResult {
 	s.mu.Unlock()
 
 	// 2. Re-probe in case someone started dsh web in a terminal since we
-	//    last checked. If it is up now, do not start a second process.
+	//    last checked. A reachable endpoint that answers 401 with dsh's
+	//    auth message is a dsh web process whose random launch token this
+	//    app does not know: navigate to it only if a remembered tokenized
+	//    URL still authenticates, otherwise take the instance over by
+	//    terminating it and relaunching below so the fresh tokenized URL
+	//    can be read from its output.
 	probeURL := s.defaultProbeURL()
-	if s.probeFn(probeURL) {
+	if probe := s.probeWithNote(probeURL); probe.reachable {
+		if !probe.unauthorized {
+			s.mu.Lock()
+			s.running = true
+			s.currentURL = probeURL
+			s.mu.Unlock()
+			slog.Info("DSH already running; navigating without starting a new process")
+			s.navigateMainWindow(probeURL)
+			return StartResult{Success: true, URL: probeURL}
+		}
 		s.mu.Lock()
-		s.running = true
-		s.currentURL = probeURL
+		knownURL := s.currentURL
 		s.mu.Unlock()
-		slog.Info("DSH already running; navigating without starting a new process")
-		s.navigateMainWindow(probeURL)
-		return StartResult{Success: true, URL: probeURL}
+		if urlHasToken(knownURL) && probeURLAuthorized(s.probeFn, knownURL) {
+			s.mu.Lock()
+			s.running = true
+			s.currentURL = knownURL
+			s.mu.Unlock()
+			slog.Info("DSH already running; navigating with the remembered tokenized URL", "url", knownURL)
+			s.navigateMainWindow(knownURL)
+			return StartResult{Success: true, URL: knownURL}
+		}
+		// Only a 401 carrying dsh web's fixed auth message proves the
+		// listener really is dsh web; anything else sharing the port must
+		// never be terminated.
+		if !probe.dshUnauthorized {
+			return StartResult{Success: false, Error: fmt.Sprintf(
+				"端口 %s 已被其他程序占用（不是 dsh web），请释放该端口后重试", strings.TrimPrefix(probeURL, "http://"))}
+		}
+		if err := s.takeOverRunningDSH(probeURL); err != nil {
+			slog.Error("DSH takeover failed", "error", err)
+			return StartResult{Success: false, Error: err.Error()}
+		}
+		slog.Info("DSH takeover complete; launching a fresh dsh web to capture its launch token")
 	}
 
 	// 3. Re-attach to a process we already launched and that is still
@@ -340,6 +450,7 @@ func (s *DSHService) StartDSH() StartResult {
 		s.mu.Lock()
 		wasRunning := s.running
 		s.running = true
+		s.authLocked = false
 		s.currentURL = res.url
 		s.mu.Unlock()
 		// The monitor usually navigated already; only navigate when we
@@ -451,6 +562,7 @@ func (s *DSHService) monitorDSHProcess(proc *dshProcess) {
 		if err == nil {
 			wasRunning := s.running
 			s.running = true
+			s.authLocked = false
 			s.currentURL = url
 			navigate = !wasRunning
 		} else {
@@ -480,8 +592,23 @@ func (s *DSHService) monitorDSHProcess(proc *dshProcess) {
 // URL) until the service responds or the process exits. It has no deadline:
 // the bounded wait lives in StartDSH, while the monitor keeps this loop
 // running in the background after a StartDSH timeout.
+//
+// Readiness rules, in order of trustworthiness:
+//  1. a tokenized URL parsed from dsh's output that answers without a 401 —
+//     always ready (dsh >= 0.1.2-rc.1);
+//  2. a tokenless URL parsed from dsh's output that answers without a 401,
+//     provided no auth challenge was ever observed — an old dsh without
+//     browser auth;
+//  3. the bare origin URL answering without a 401 for a full grace period,
+//     provided no auth challenge was ever observed.
+//
+// Once dsh's 401 auth challenge has been seen (sawAuthChallenge), rules 2
+// and 3 are disabled: the server listens before its auth plugin mounts, so
+// a bare-URL success during boot would navigate the WebView straight into
+// the authentication error page. In that case only the tokenized URL counts.
 func (s *DSHService) awaitDSHReady(proc *dshProcess) (string, error) {
 	detectedURL := ""
+	bareOKSince := time.Time{}
 
 	for {
 		// 1. Did the process exit?
@@ -501,14 +628,37 @@ func (s *DSHService) awaitDSHReady(proc *dshProcess) (string, error) {
 		default:
 		}
 
-		// 3. Probe the best-known URL.
-		probeURL := s.defaultProbeURL()
-		if detectedURL != "" {
-			probeURL = detectedURL
+		// 3a. The tokenized URL from dsh's output is the preferred endpoint.
+		if detectedURL != "" && urlHasToken(detectedURL) {
+			if probe := s.probeWithNote(detectedURL); probe.reachable && !probe.unauthorized {
+				slog.Info("DSH endpoint responding", "url", detectedURL)
+				return detectedURL, nil
+			}
 		}
-		if s.probeFn(probeURL) {
-			slog.Info("DSH endpoint responding", "url", probeURL)
-			return probeURL, nil
+
+		// 3b. A tokenless URL printed by dsh means this build serves the
+		//     bare origin without browser auth.
+		if detectedURL != "" && !urlHasToken(detectedURL) && !s.hasSeenAuthChallenge() {
+			if probe := s.probeWithNote(detectedURL); probe.reachable && !probe.unauthorized {
+				slog.Info("DSH endpoint responding", "url", detectedURL)
+				return detectedURL, nil
+			}
+		}
+
+		// 3c. The bare origin URL, trusted only when no auth challenge was
+		//     ever observed and it keeps answering for a full grace period.
+		if !s.hasSeenAuthChallenge() {
+			if probe := s.probeWithNote(s.defaultProbeURL()); probe.reachable && !probe.unauthorized {
+				if bareOKSince.IsZero() {
+					bareOKSince = time.Now()
+				} else if time.Since(bareOKSince) >= s.bareOriginGrace {
+					probeURL := s.defaultProbeURL()
+					slog.Info("DSH endpoint responding", "url", probeURL)
+					return probeURL, nil
+				}
+			} else {
+				bareOKSince = time.Time{}
+			}
 		}
 
 		// 4. Wait a little before the next poll.
@@ -524,6 +674,22 @@ func (s *DSHService) awaitDSHReady(proc *dshProcess) (string, error) {
 			}
 		}
 	}
+}
+
+// hasSeenAuthChallenge reports whether a dsh web endpoint answered with its
+// 401 auth challenge at least once.
+func (s *DSHService) hasSeenAuthChallenge() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sawAuthChallenge
+}
+
+// noteAuthChallenge records that a probe observed dsh web's 401 auth
+// message, which makes the readiness logic require the tokenized URL.
+func (s *DSHService) noteAuthChallenge() {
+	s.mu.Lock()
+	s.sawAuthChallenge = true
+	s.mu.Unlock()
 }
 
 // aliveOwnedProcess returns the still-booting dsh process this app launched,
@@ -544,6 +710,26 @@ func (s *DSHService) aliveOwnedProcess() *dshProcess {
 	default:
 		return proc
 	}
+}
+
+// takeOverRunningDSH terminates the dsh web process listening on the port
+// of probeURL whose launch token this app does not know, so StartDSH can
+// relaunch dsh web itself and read the fresh tokenized URL from its output.
+//
+// Safety: the caller must have verified that the endpoint answers 401 with
+// dsh web's fixed auth message (probeResult.dshUnauthorized) — that is the
+// strongest available proof that the listener really is dsh web before its
+// process is terminated. A non-dsh service on the port is never touched.
+func (s *DSHService) takeOverRunningDSH(probeURL string) error {
+	port, err := portFromURL(probeURL)
+	if err != nil {
+		return fmt.Errorf("无法解析探测端口 (%q): %w", probeURL, err)
+	}
+	slog.Info("taking over dsh web without a known launch token", "url", probeURL, "port", port)
+	if err := takeOverPortListenerFn(port); err != nil {
+		return fmt.Errorf("接管已运行的 dsh web 失败: %w", err)
+	}
+	return nil
 }
 
 // startupFailure builds a readable error for the case where the dsh

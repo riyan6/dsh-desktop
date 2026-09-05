@@ -64,6 +64,18 @@ func validateDSHURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
+// urlHasToken reports whether the URL carries a non-empty ?token= query
+// parameter. dsh web (>= 0.1.2-rc.1) prints its random per-process launch
+// token in the URL it emits on startup; only a URL with that token can
+// authenticate the WebView against the running dsh process.
+func urlHasToken(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return u.Query().Get("token") != ""
+}
+
 // isLoopbackHost reports whether host is one of the allowed loopback hosts.
 func isLoopbackHost(host string) bool {
 	host = strings.ToLower(strings.TrimSpace(host))

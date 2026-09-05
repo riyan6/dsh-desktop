@@ -56,6 +56,16 @@ func TestExtractDSHURL(t *testing.T) {
 			input:  "see (http://127.0.0.1:3080)",
 			expect: "http://127.0.0.1:3080",
 		},
+		{
+			name:   "dsh web with launch token",
+			input:  "dsh web: http://127.0.0.1:3080/?token=hlHqCUvZ-BaRihzrQYsJi3FUjqdZQ2JKJxKBmTE-GAs\n",
+			expect: "http://127.0.0.1:3080/?token=hlHqCUvZ-BaRihzrQYsJi3FUjqdZQ2JKJxKBmTE-GAs",
+		},
+		{
+			name:   "dsh web with launch token and lan url",
+			input:  "dsh web: http://127.0.0.1:3080/?token=abc123 (LAN: http://192.168.1.5:3080/?token=abc123)\n",
+			expect: "http://127.0.0.1:3080/?token=abc123",
+		},
 	}
 
 	for _, tc := range cases {

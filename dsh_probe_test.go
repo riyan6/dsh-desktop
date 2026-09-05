@@ -64,3 +64,75 @@ func TestProbeDSHWeb_SlowServerTimesOut(t *testing.T) {
 		t.Errorf("probe took %v; expected quick timeout", elapsed)
 	}
 }
+
+// TestProbeDSHWebDetailed_Classification verifies the three-way result:
+// reachable, unauthorized (401) and dshUnauthorized (401 with dsh web's
+// fixed auth message).
+func TestProbeDSHWebDetailed_Classification(t *testing.T) {
+	cases := []struct {
+		name            string
+		status          int
+		body            string
+		reachable       bool
+		unauthorized    bool
+		dshUnauthorized bool
+	}{
+		{
+			name:      "ok",
+			status:    http.StatusOK,
+			body:      "hello",
+			reachable: true,
+		},
+		{
+			name:      "not found stays reachable only",
+			status:    http.StatusNotFound,
+			body:      "nope",
+			reachable: true,
+		},
+		{
+			name:            "dsh auth challenge",
+			status:          http.StatusUnauthorized,
+			body:            "dsh web authentication required; reopen the URL printed by dsh web.\n",
+			reachable:       true,
+			unauthorized:    true,
+			dshUnauthorized: true,
+		},
+		{
+			name:         "foreign 401 is not treated as dsh",
+			status:       http.StatusUnauthorized,
+			body:         "please log in to the admin panel",
+			reachable:    true,
+			unauthorized: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			got := probeDSHWebDetailed(srv.URL)
+			if got.reachable != tc.reachable {
+				t.Errorf("reachable = %v, want %v", got.reachable, tc.reachable)
+			}
+			if got.unauthorized != tc.unauthorized {
+				t.Errorf("unauthorized = %v, want %v", got.unauthorized, tc.unauthorized)
+			}
+			if got.dshUnauthorized != tc.dshUnauthorized {
+				t.Errorf("dshUnauthorized = %v, want %v", got.dshUnauthorized, tc.dshUnauthorized)
+			}
+		})
+	}
+}
+
+func TestProbeDSHWebDetailed_DeadServer(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := dead.URL
+	dead.Close()
+
+	if got := probeDSHWebDetailed(url); got.reachable {
+		t.Errorf("probeDSHWebDetailed(%s) = reachable, want not reachable", url)
+	}
+}

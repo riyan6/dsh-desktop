@@ -46,7 +46,7 @@ func openSettingsWindow(app *application.App) {
 		MinWidth:         620,
 		MinHeight:        480,
 		URL:              "/settings.html",
-		BackgroundColour: application.NewRGB(242, 243, 245), // matches --bg-page in style.css
+		BackgroundColour: application.NewRGB(255, 255, 255), // settings page fills the window with a white card
 		DevToolsEnabled:  false,
 	})
 }

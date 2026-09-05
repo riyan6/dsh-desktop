@@ -218,25 +218,21 @@ code {
 }
 
 /* ============================================================
-   Settings Window (DSH-style dialog)
+   Settings Window (fills the native window)
    ============================================================ */
 
 .settings-stage {
     height: 100vh;
-    background: var(--bg-page);
+    background: var(--bg-card);
     display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 28px;
+    align-items: stretch;
+    justify-content: stretch;
 }
 
 .settings-dialog {
-    width: min(860px, 100%);
-    height: min(640px, 100%);
+    width: 100%;
+    height: 100%;
     background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-card);
     display: flex;
     flex-direction: column;
     overflow: hidden;
